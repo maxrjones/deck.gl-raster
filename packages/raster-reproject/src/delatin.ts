@@ -45,12 +45,15 @@ export interface ReprojectionFns {
   inverseTransform(x: number, y: number): [number, number];
 
   /**
-   * Apply the forward projection from input CRS to output CRS.
+   * Apply the forward projection from input CRS to the output coordinate
+   * space used for mesh vertex positions (e.g. EPSG:4326 or deck.gl world
+   * coordinates).
    */
   forwardReproject(x: number, y: number): [number, number];
 
   /**
-   * Apply the inverse projection from output CRS back to input CRS.
+   * Apply the inverse projection from the output coordinate space back to
+   * input CRS. Must be the exact inverse of {@link forwardReproject}.
    */
   inverseReproject(x: number, y: number): [number, number];
 }

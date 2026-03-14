@@ -2,14 +2,17 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as affine from "@developmentseed/affine";
+import type { ReprojectionFns } from "@developmentseed/raster-reproject";
 import { RasterReprojector } from "@developmentseed/raster-reproject";
 import proj4 from "proj4";
 import type { PROJJSONDefinition } from "proj4/dist/lib/core";
-import { describe, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const FIXTURES_DIR = resolve(join(__dirname, "..", "..", "..", "fixtures"));
+
+const EARTH_CIRCUMFERENCE = 2 * Math.PI * 6378137;
 
 type FixtureJSON = {
   width: number;
@@ -37,7 +40,37 @@ function fromAffine(
   };
 }
 
-function parseFixture(fixturePath: string): RasterReprojector {
+/**
+ * Build reprojection functions that output deck.gl world coordinates
+ * (Web Mercator normalized to [0, 512]), matching the COGLayer approach.
+ */
+function worldCoordReproject(
+  sourceProjection: string | PROJJSONDefinition,
+): Pick<ReprojectionFns, "forwardReproject" | "inverseReproject"> {
+  const converter3857 = proj4(sourceProjection, "EPSG:3857");
+  return {
+    forwardReproject: (x: number, y: number): [number, number] => {
+      const [mercX, mercY] = converter3857.forward<[number, number]>(
+        [x, y],
+        false,
+      );
+      return [
+        (mercX / EARTH_CIRCUMFERENCE + 0.5) * 512,
+        (mercY / EARTH_CIRCUMFERENCE + 0.5) * 512,
+      ];
+    },
+    inverseReproject: (wx: number, wy: number): [number, number] => {
+      const mercX = (wx / 512 - 0.5) * EARTH_CIRCUMFERENCE;
+      const mercY = (wy / 512 - 0.5) * EARTH_CIRCUMFERENCE;
+      return converter3857.inverse<[number, number]>([mercX, mercY], false);
+    },
+  };
+}
+
+function parseFixture(
+  fixturePath: string,
+  reproject?: Pick<ReprojectionFns, "forwardReproject" | "inverseReproject">,
+): { reprojector: RasterReprojector; fns: ReprojectionFns } {
   const {
     width,
     height,
@@ -65,17 +98,23 @@ function parseFixture(fixturePath: string): RasterReprojector {
   }
 
   const { inverseTransform, forwardTransform } = fromAffine(affineGeotransform);
-  const converter = proj4(projjson || wkt2, "EPSG:4326");
 
-  const reprojectionFns = {
+  if (!reproject) {
+    const converter = proj4(projjson || wkt2, "EPSG:4326");
+    reproject = {
+      forwardReproject: (x: number, y: number) =>
+        converter.forward<[number, number]>([x, y], false),
+      inverseReproject: (x: number, y: number) =>
+        converter.inverse<[number, number]>([x, y], false),
+    };
+  }
+
+  const fns: ReprojectionFns = {
     forwardTransform,
     inverseTransform,
-    forwardReproject: (x: number, y: number) =>
-      converter.forward<[number, number]>([x, y], false),
-    inverseReproject: (x: number, y: number) =>
-      converter.inverse<[number, number]>([x, y], false),
+    ...reproject,
   };
-  return new RasterReprojector(reprojectionFns, width, height);
+  return { reprojector: new RasterReprojector(fns, width, height), fns };
 }
 
 function serializeMesh(reprojector: RasterReprojector) {
@@ -91,7 +130,7 @@ describe("NAIP", () => {
   it("should generate reprojection mesh", () => {
     const baseFname = "m_4007307_sw_18_060_20220803";
     const fixturePath = join(FIXTURES_DIR, `${baseFname}.json`);
-    const reprojector = parseFixture(fixturePath);
+    const { reprojector } = parseFixture(fixturePath);
     reprojector.run(0.125);
 
     const meshJSON = serializeMesh(reprojector);
@@ -106,7 +145,7 @@ describe("nz-imagery", () => {
     const fixturePath = join(FIXTURES_DIR, `${baseFname}.json`);
 
     console.time(`Create reprojector for ${baseFname}`);
-    const reprojector = parseFixture(fixturePath);
+    const { reprojector } = parseFixture(fixturePath);
     console.timeEnd(`Create reprojector for ${baseFname}`);
 
     console.time(`Run reprojector for ${baseFname}`);
@@ -125,7 +164,7 @@ describe("nlcd", () => {
     const fixturePath = join(FIXTURES_DIR, `${baseFname}.json`);
 
     console.time(`Create reprojector for ${baseFname}`);
-    const reprojector = parseFixture(fixturePath);
+    const { reprojector } = parseFixture(fixturePath);
     console.timeEnd(`Create reprojector for ${baseFname}`);
 
     console.time(`Run reprojector for ${baseFname}`);
@@ -144,7 +183,7 @@ describe("modis", () => {
     const fixturePath = join(FIXTURES_DIR, `${baseFname}.json`);
 
     console.time(`Create reprojector for ${baseFname}`);
-    const reprojector = parseFixture(fixturePath);
+    const { reprojector } = parseFixture(fixturePath);
     console.timeEnd(`Create reprojector for ${baseFname}`);
 
     console.time(`Run reprojector for ${baseFname}`);
@@ -154,5 +193,122 @@ describe("modis", () => {
     const meshJSON = serializeMesh(reprojector);
     const outputPath = join(FIXTURES_DIR, `${baseFname}.mesh.json`);
     writeFileSync(outputPath, meshJSON);
+  });
+});
+
+describe("world-coordinate reprojection", () => {
+  it("forwardToWorld and inverseFromWorld are exact inverses", () => {
+    const fixturePath = join(
+      FIXTURES_DIR,
+      "m_4007307_sw_18_060_20220803.json",
+    );
+    const { projjson }: FixtureJSON = JSON.parse(
+      readFileSync(fixturePath, "utf-8"),
+    );
+    const { fns } = parseFixture(
+      fixturePath,
+      worldCoordReproject(projjson!),
+    );
+
+    // Pick a point in the middle of the tile in source CRS
+    const [srcX, srcY] = fns.forwardTransform(100, 100);
+    const [wx, wy] = fns.forwardReproject(srcX, srcY);
+    const [srcX2, srcY2] = fns.inverseReproject(wx, wy);
+
+    expect(srcX2).toBeCloseTo(srcX, 6);
+    expect(srcY2).toBeCloseTo(srcY, 6);
+  });
+
+  it("world coordinates are in [0, 512] range", () => {
+    const fixturePath = join(
+      FIXTURES_DIR,
+      "m_4007307_sw_18_060_20220803.json",
+    );
+    const { projjson }: FixtureJSON = JSON.parse(
+      readFileSync(fixturePath, "utf-8"),
+    );
+    const { fns } = parseFixture(
+      fixturePath,
+      worldCoordReproject(projjson!),
+    );
+
+    for (const [px, py] of [
+      [0, 0],
+      [100, 0],
+      [0, 100],
+      [100, 100],
+    ]) {
+      const [srcX, srcY] = fns.forwardTransform(px, py);
+      const [wx, wy] = fns.forwardReproject(srcX, srcY);
+      expect(wx).toBeGreaterThanOrEqual(0);
+      expect(wx).toBeLessThanOrEqual(512);
+      expect(wy).toBeGreaterThanOrEqual(0);
+      expect(wy).toBeLessThanOrEqual(512);
+    }
+  });
+
+  it("northern-hemisphere data produces world Y > 256", () => {
+    // NAIP tile is in UTM zone 18N (northern hemisphere, ~40°N)
+    // In deck.gl's Y-up world coordinates, Y > 256 means northern hemisphere
+    const fixturePath = join(
+      FIXTURES_DIR,
+      "m_4007307_sw_18_060_20220803.json",
+    );
+    const { projjson }: FixtureJSON = JSON.parse(
+      readFileSync(fixturePath, "utf-8"),
+    );
+    const { fns } = parseFixture(
+      fixturePath,
+      worldCoordReproject(projjson!),
+    );
+
+    const [srcX, srcY] = fns.forwardTransform(0, 0);
+    const [, wy] = fns.forwardReproject(srcX, srcY);
+    expect(wy).toBeGreaterThan(256);
+  });
+
+  it("southern-hemisphere data produces world Y < 256", () => {
+    // CC11 fixture is New Zealand (NZGD2000 / NZTM2000, ~45°S)
+    const fixturePath = join(FIXTURES_DIR, "CC11.json");
+    const { projjson }: FixtureJSON = JSON.parse(
+      readFileSync(fixturePath, "utf-8"),
+    );
+    const { fns } = parseFixture(
+      fixturePath,
+      worldCoordReproject(projjson!),
+    );
+
+    const [srcX, srcY] = fns.forwardTransform(0, 0);
+    const [, wy] = fns.forwardReproject(srcX, srcY);
+    expect(wy).toBeLessThan(256);
+  });
+
+  it("generates refined mesh with world-coordinate reprojection", () => {
+    const fixturePath = join(
+      FIXTURES_DIR,
+      "m_4007307_sw_18_060_20220803.json",
+    );
+    const { projjson }: FixtureJSON = JSON.parse(
+      readFileSync(fixturePath, "utf-8"),
+    );
+    const { reprojector } = parseFixture(
+      fixturePath,
+      worldCoordReproject(projjson!),
+    );
+    reprojector.run(0.125);
+
+    // Should produce more than the initial 2 triangles
+    const numTriangles = reprojector.triangles.length / 3;
+    expect(numTriangles).toBeGreaterThan(2);
+
+    // All output positions should be in valid world coordinate range
+    for (let i = 0; i < reprojector.exactOutputPositions.length; i += 2) {
+      const wx = reprojector.exactOutputPositions[i]!;
+      const wy = reprojector.exactOutputPositions[i + 1]!;
+      expect(wx).toBeGreaterThanOrEqual(0);
+      expect(wx).toBeLessThanOrEqual(512);
+      expect(wy).toBeGreaterThanOrEqual(0);
+      expect(wy).toBeLessThanOrEqual(512);
+    }
   });
 });
