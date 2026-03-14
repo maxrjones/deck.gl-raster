@@ -273,12 +273,12 @@ export class COGLayer<
       const [mercX, mercY] = forwardTo3857(x, y);
       return [
         (mercX / EARTH_CIRCUMFERENCE + 0.5) * 512,
-        (0.5 - mercY / EARTH_CIRCUMFERENCE) * 512,
+        (mercY / EARTH_CIRCUMFERENCE + 0.5) * 512,
       ];
     };
     const inverseFromWorld = (wx: number, wy: number): [number, number] => {
       const mercX = (wx / 512 - 0.5) * EARTH_CIRCUMFERENCE;
-      const mercY = (0.5 - wy / 512) * EARTH_CIRCUMFERENCE;
+      const mercY = (wy / 512 - 0.5) * EARTH_CIRCUMFERENCE;
       return inverseFrom3857(mercX, mercY);
     };
 
