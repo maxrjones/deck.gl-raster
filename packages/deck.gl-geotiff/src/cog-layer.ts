@@ -254,8 +254,6 @@ export class COGLayer<
     const converter4326 = proj4(sourceProjection, "EPSG:4326");
     const forwardTo4326 = (x: number, y: number) =>
       converter4326.forward<[number, number]>([x, y], false);
-    const _inverseFrom4326 = (x: number, y: number) =>
-      converter4326.inverse<[number, number]>([x, y], false);
 
     // @ts-expect-error - proj4 typings are incomplete and don't support
     // wkt-parser input
