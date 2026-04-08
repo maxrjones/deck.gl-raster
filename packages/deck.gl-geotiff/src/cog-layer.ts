@@ -102,6 +102,7 @@ type COGLayerDataProps<DataT extends MinimalDataT> =
 
 export type COGLayerProps<DataT extends MinimalDataT = DefaultDataT> =
   CompositeLayerProps &
+    Pick<TileLayerProps, "maxRequests"> &
     COGLayerDataProps<DataT> & {
       /**
        * Cloud-optimized GeoTIFF input.
@@ -197,8 +198,9 @@ export class COGLayer<
   declare state: {
     geotiff: GeoTIFF;
     forwardTo4326?: ReprojectionFns["forwardReproject"];
-    inverseFrom4326?: ReprojectionFns["inverseReproject"];
     forwardTo3857?: ReprojectionFns["forwardReproject"];
+    forwardToWorld?: ReprojectionFns["forwardReproject"];
+    inverseFromWorld?: ReprojectionFns["inverseReproject"];
     tms?: TileMatrixSet;
     defaultGetTileData?: COGLayerProps<TextureDataT>["getTileData"];
     defaultRenderTile?: COGLayerProps<TextureDataT>["renderTile"];
@@ -229,8 +231,9 @@ export class COGLayer<
       geotiff: undefined,
       tms: undefined,
       forwardTo4326: undefined,
-      inverseFrom4326: undefined,
       forwardTo3857: undefined,
+      forwardToWorld: undefined,
+      inverseFromWorld: undefined,
       defaultGetTileData: undefined,
       defaultRenderTile: undefined,
     });
@@ -246,19 +249,41 @@ export class COGLayer<
 
     const tms = generateTileMatrixSet(geotiff, sourceProjection);
 
-    // @ts-expect-error - proj4 typings are incomplete and don't support
-    // wkt-parser input
-    const converter4326 = proj4(sourceProjection, "EPSG:4326");
+    // Use string CRS codes when available for proj4 transformer construction.
+    // proj4 doesn't reliably build working transformers from projection *objects*
+    // (returns NaN for many identity and near-identity transforms), so prefer
+    // the numeric EPSG code string form when we have it.
+    const proj4Source =
+      typeof crs === "number" ? `EPSG:${crs}` : (sourceProjection as never);
+
+    const converter4326 = proj4(proj4Source, "EPSG:4326");
     const forwardTo4326 = (x: number, y: number) =>
       converter4326.forward<[number, number]>([x, y], false);
-    const inverseFrom4326 = (x: number, y: number) =>
-      converter4326.inverse<[number, number]>([x, y], false);
 
-    // @ts-expect-error - proj4 typings are incomplete and don't support
-    // wkt-parser input
-    const converter3857 = proj4(sourceProjection, "EPSG:3857");
+    const converter3857 = proj4(proj4Source, "EPSG:3857");
     const forwardTo3857 = (x: number, y: number) =>
       converter3857.forward<[number, number]>([x, y], false);
+    const inverseFrom3857 = (x: number, y: number) =>
+      converter3857.inverse<[number, number]>([x, y], false);
+
+    // Build reprojection functions that output deck.gl world coordinates
+    // (Web Mercator normalized to [0, 512]). This ensures the Delaunay mesh
+    // is refined to account for the Mercator nonlinearity, which prevents
+    // spatial distortion when the GPU linearly interpolates UV coordinates
+    // in screen space.
+    const EARTH_CIRCUMFERENCE = 2 * Math.PI * 6378137;
+    const forwardToWorld = (x: number, y: number): [number, number] => {
+      const [mercX, mercY] = forwardTo3857(x, y);
+      return [
+        (mercX / EARTH_CIRCUMFERENCE + 0.5) * 512,
+        (mercY / EARTH_CIRCUMFERENCE + 0.5) * 512,
+      ];
+    };
+    const inverseFromWorld = (wx: number, wy: number): [number, number] => {
+      const mercX = (wx / 512 - 0.5) * EARTH_CIRCUMFERENCE;
+      const mercY = (wy / 512 - 0.5) * EARTH_CIRCUMFERENCE;
+      return inverseFrom3857(mercX, mercY);
+    };
 
     if (this.props.onGeoTIFFLoad) {
       const geographicBounds = getGeographicBounds(geotiff, converter4326);
@@ -280,8 +305,9 @@ export class COGLayer<
       geotiff,
       tms,
       forwardTo4326,
-      inverseFrom4326,
       forwardTo3857,
+      forwardToWorld,
+      inverseFromWorld,
     });
   }
 
@@ -357,8 +383,8 @@ export class COGLayer<
       tile: Tile2DHeader<GetTileDataResult<DataT>>;
     },
     tms: TileMatrixSet,
-    forwardTo4326: ReprojectionFns["forwardReproject"],
-    inverseFrom4326: ReprojectionFns["inverseReproject"],
+    forwardToWorld: ReprojectionFns["forwardReproject"],
+    inverseFromWorld: ReprojectionFns["inverseReproject"],
   ): Layer | LayersList | null {
     const { maxError, debug, debugOpacity } = this.props;
     const { tile } = props;
@@ -399,8 +425,8 @@ export class COGLayer<
             reprojectionFns: {
               forwardTransform,
               inverseTransform,
-              forwardReproject: forwardTo4326,
-              inverseReproject: inverseFrom4326,
+              forwardReproject: forwardToWorld,
+              inverseReproject: inverseFromWorld,
             },
             debug,
             debugOpacity,
@@ -424,13 +450,15 @@ export class COGLayer<
         return [];
       }
 
-      // Project bounds from image CRS to WGS84
+      // Project bounds from image CRS to WGS84 (for the debug PathLayer,
+      // which uses LNGLAT coordinates)
       const { topLeft, topRight, bottomLeft, bottomRight } = projectedBounds;
+      const projectTo4326 = this.state.forwardTo4326!;
 
-      const topLeftWgs84 = forwardTo4326(topLeft[0], topLeft[1]);
-      const topRightWgs84 = forwardTo4326(topRight[0], topRight[1]);
-      const bottomRightWgs84 = forwardTo4326(bottomRight[0], bottomRight[1]);
-      const bottomLeftWgs84 = forwardTo4326(bottomLeft[0], bottomLeft[1]);
+      const topLeftWgs84 = projectTo4326(topLeft[0], topLeft[1]);
+      const topRightWgs84 = projectTo4326(topRight[0], topRight[1]);
+      const bottomRightWgs84 = projectTo4326(bottomRight[0], bottomRight[1]);
+      const bottomLeftWgs84 = projectTo4326(bottomLeft[0], bottomLeft[1]);
 
       // Create a closed path around the tile bounds
       const path = [
@@ -461,8 +489,9 @@ export class COGLayer<
   renderTileLayer(
     tms: TileMatrixSet,
     forwardTo4326: ReprojectionFns["forwardReproject"],
-    inverseFrom4326: ReprojectionFns["inverseReproject"],
     forwardTo3857: ReprojectionFns["forwardReproject"],
+    forwardToWorld: ReprojectionFns["forwardReproject"],
+    inverseFromWorld: ReprojectionFns["inverseReproject"],
     geotiff: GeoTIFF,
   ): TileLayer {
     // Create a factory class that wraps COGTileset2D with the metadata
@@ -480,18 +509,26 @@ export class COGLayer<
       TilesetClass: TileMatrixSetTilesetFactory,
       getTileData: async (tile) => this._getTileData(tile, geotiff, tms),
       renderSubLayers: (props) =>
-        this._renderSubLayers(props, tms, forwardTo4326, inverseFrom4326),
+        this._renderSubLayers(props, tms, forwardToWorld, inverseFromWorld),
+      maxRequests: this.props.maxRequests,
     });
   }
 
   renderLayers() {
-    const { forwardTo4326, inverseFrom4326, forwardTo3857, tms, geotiff } =
-      this.state;
+    const {
+      forwardTo4326,
+      forwardTo3857,
+      forwardToWorld,
+      inverseFromWorld,
+      tms,
+      geotiff,
+    } = this.state;
 
     if (
       !forwardTo4326 ||
-      !inverseFrom4326 ||
       !forwardTo3857 ||
+      !forwardToWorld ||
+      !inverseFromWorld ||
       !tms ||
       !geotiff
     ) {
@@ -504,8 +541,9 @@ export class COGLayer<
     return this.renderTileLayer(
       tms,
       forwardTo4326,
-      inverseFrom4326,
       forwardTo3857,
+      forwardToWorld,
+      inverseFromWorld,
       geotiff,
     );
   }

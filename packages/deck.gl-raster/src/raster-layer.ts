@@ -3,7 +3,7 @@ import type {
   Layer,
   UpdateParameters,
 } from "@deck.gl/core";
-import { CompositeLayer } from "@deck.gl/core";
+import { COORDINATE_SYSTEM, CompositeLayer } from "@deck.gl/core";
 import { PolygonLayer } from "@deck.gl/layers";
 import type { ReprojectionFns } from "@developmentseed/raster-reproject";
 import { RasterReprojector } from "@developmentseed/raster-reproject";
@@ -171,6 +171,7 @@ export class RasterLayer extends CompositeLayer<RasterLayerProps> {
     return new PolygonLayer(
       this.getSubLayerProps({
         id: "polygon",
+        coordinateSystem: COORDINATE_SYSTEM.CARTESIAN,
         // https://deck.gl/docs/developer-guide/performance#supply-binary-blobs-to-the-data-prop
         // This `data` gets passed into `getPolygon` with the row index.
         data: { reprojector, length: reprojector.triangles.length / 3 },
@@ -257,6 +258,10 @@ export class RasterLayer extends CompositeLayer<RasterLayerProps> {
       this.getSubLayerProps({
         id: "raster",
         renderPipeline: this._createRenderPipeline(),
+        // Mesh positions are in deck.gl world coordinates (Web Mercator
+        // normalized to [0, 512]), so use CARTESIAN to skip the built-in
+        // lng/lat → Mercator projection.
+        coordinateSystem: COORDINATE_SYSTEM.CARTESIAN,
         // Dummy data because we're only rendering _one_ instance of this mesh
         // https://github.com/visgl/deck.gl/blob/93111b667b919148da06ff1918410cf66381904f/modules/geo-layers/src/terrain-layer/terrain-layer.ts#L241
         data: [1],
