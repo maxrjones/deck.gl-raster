@@ -429,10 +429,26 @@ export class RasterTileNode {
     const tileMatrix = this.tileMatrix;
     const [minZ, maxZ] = zRange;
 
-    const tileCrsBounds = computeProjectedTileBounds(tileMatrix, {
+    const rawTileCrsBounds = computeProjectedTileBounds(tileMatrix, {
       x: this.x,
       y: this.y,
     });
+
+    // Clamp tile bounds to the tile matrix set's declared bounding box.
+    // This matters for grids where the outermost tiles overshoot the
+    // raster's actual extent (common for geographic CRSes where the tile
+    // matrix's matrixWidth × tileWidth doesn't evenly divide the raster).
+    // Without this clamp, projectTo3857 can be called on coordinates past
+    // ±90° latitude, which produces NaN and poisons the bounding volume.
+    const tmsBbox = this.metadata.boundingBox;
+    const tileCrsBounds: [number, number, number, number] = tmsBbox
+      ? [
+          Math.max(rawTileCrsBounds[0], tmsBbox.lowerLeft[0]),
+          Math.max(rawTileCrsBounds[1], tmsBbox.lowerLeft[1]),
+          Math.min(rawTileCrsBounds[2], tmsBbox.upperRight[0]),
+          Math.min(rawTileCrsBounds[3], tmsBbox.upperRight[1]),
+        ]
+      : rawTileCrsBounds;
 
     const refPointsEPSG3857 = sampleReferencePointsInEPSG3857(
       REF_POINTS_9,

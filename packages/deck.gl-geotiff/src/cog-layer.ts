@@ -249,15 +249,18 @@ export class COGLayer<
 
     const tms = generateTileMatrixSet(geotiff, sourceProjection);
 
-    // @ts-expect-error - proj4 typings are incomplete and don't support
-    // wkt-parser input
-    const converter4326 = proj4(sourceProjection, "EPSG:4326");
+    // Use string CRS codes when available for proj4 transformer construction.
+    // proj4 doesn't reliably build working transformers from projection *objects*
+    // (returns NaN for many identity and near-identity transforms), so prefer
+    // the numeric EPSG code string form when we have it.
+    const proj4Source =
+      typeof crs === "number" ? `EPSG:${crs}` : (sourceProjection as never);
+
+    const converter4326 = proj4(proj4Source, "EPSG:4326");
     const forwardTo4326 = (x: number, y: number) =>
       converter4326.forward<[number, number]>([x, y], false);
 
-    // @ts-expect-error - proj4 typings are incomplete and don't support
-    // wkt-parser input
-    const converter3857 = proj4(sourceProjection, "EPSG:3857");
+    const converter3857 = proj4(proj4Source, "EPSG:3857");
     const forwardTo3857 = (x: number, y: number) =>
       converter3857.forward<[number, number]>([x, y], false);
     const inverseFrom3857 = (x: number, y: number) =>
